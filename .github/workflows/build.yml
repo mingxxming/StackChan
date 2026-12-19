@@ -5,6 +5,10 @@ on:
   push:
     branches: [main]
 
+defaults:
+  run:
+    shell: bash
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -15,17 +19,22 @@ jobs:
 
       - name: Show toolchain
         run: |
+          source "$IDF_PATH/export.sh"
           echo "IDF_PATH=$IDF_PATH"
           idf.py --version
           python3 --version
 
       - name: Fetch dependencies & apply preview_image tweak
         working-directory: firmware
-        run: python3 ./fetch_repos.py
+        run: |
+          source "$IDF_PATH/export.sh"
+          python3 ./fetch_repos.py
 
       - name: Build firmware
         working-directory: firmware
-        run: idf.py build
+        run: |
+          source "$IDF_PATH/export.sh"
+          idf.py build
 
       - name: Collect firmware binaries
         run: |
