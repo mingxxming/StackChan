@@ -1,6 +1,42 @@
 import os
+import re
 import subprocess
 import json
+
+
+def expose_preview_image_to_llm(xiaozhi_path):
+    """把 self.screen.preview_image 从 user-only 改为 LLM 可见的普通工具。
+
+    官方 xiaozhi-esp32 把 preview_image 注册为 AddUserOnlyTool，tools/list 会对
+    LLM 隐藏它，导致对话里无法让 LLM 正规调用它把单词卡图片显示到屏幕。
+    这里在官方 patch 应用后精确替换该处的 AddUserOnlyTool 为 AddTool。
+    幂等：已是 AddTool 则跳过；状态异常则报错，绝不静默跳过。
+    """
+    target = os.path.join(xiaozhi_path, "main", "mcp_server.cc")
+    if not os.path.isfile(target):
+        raise RuntimeError(f"mcp_server.cc 不存在: {target}，无法改 preview_image 可见性")
+    src = open(target, encoding="utf-8").read()
+
+    already = re.search(r'AddTool\(\s*"self\.screen\.preview_image"', src)
+    user_only = re.search(r'AddUserOnlyTool\(\s*"self\.screen\.preview_image"', src)
+
+    if user_only and not already:
+        new_src = re.sub(
+            r'AddUserOnlyTool(\(\s*"self\.screen\.preview_image")',
+            r'AddTool\1',
+            src,
+            count=1,
+        )
+        open(target, "w", encoding="utf-8").write(new_src)
+        print(f"OK: self.screen.preview_image -> AddTool (LLM 可见) -> {target}")
+        return
+    if already and not user_only:
+        print(f"SKIP: self.screen.preview_image 已是 AddTool -> {target}")
+        return
+    raise RuntimeError(
+        f"preview_image 注册状态异常: user_only={bool(user_only)}, already={bool(already)}; "
+        f"源码结构可能已变，拒绝静默跳过"
+    )
 
 
 def apply_repo_patch(path, patch_path):
@@ -59,6 +95,10 @@ def clone_or_update_repo(
             else os.path.join(os.getcwd(), patch_path)
         )
         apply_repo_patch(path, patch_full_path)
+
+    # 官方 patch 应用后，把 preview_image 暴露给 LLM（对话里显示单词卡图片用）
+    if os.path.basename(path.rstrip(os.sep)) == "xiaozhi-esp32":
+        expose_preview_image_to_llm(path)
 
 
 def fetch_dependencies():
