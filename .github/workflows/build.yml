@@ -1,0 +1,45 @@
+name: Build StackChan 1.6.2 (custom)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container: espressif/idf:v6.1
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Show toolchain
+        run: |
+          echo "IDF_PATH=$IDF_PATH"
+          idf.py --version
+          python3 --version
+
+      - name: Fetch dependencies & apply preview_image tweak
+        working-directory: firmware
+        run: python3 ./fetch_repos.py
+
+      - name: Build firmware
+        working-directory: firmware
+        run: idf.py build
+
+      - name: Collect firmware binaries
+        run: |
+          mkdir -p firmware-out
+          cp firmware/build/*.bin firmware-out/ 2>/dev/null || true
+          cp firmware/build/bootloader/bootloader.bin firmware-out/ 2>/dev/null || true
+          cp firmware/build/partition_table/partition-table.bin firmware-out/ 2>/dev/null || true
+          cp firmware/build/flasher_args.json firmware-out/ 2>/dev/null || true
+          echo "--- collected ---"
+          ls -lh firmware-out/
+
+      - name: Upload firmware artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: stackchan-1.6.2-custom
+          path: firmware-out/
+          if-no-files-found: error
