@@ -130,6 +130,173 @@ def fix_preview_image_jpeg_decode(xiaozhi_path):
     print(f"OK: preview_image 改用 esp_jpeg_dec 解码 -> {target}")
 
 
+def set_preview_image_duration(xiaozhi_path):
+    """把图片上屏显示时长从 5 秒改为 10 秒。
+
+    lcd_display.h 里的 PREVIEW_IMAGE_DURATION_MS 宏被主显示路径和 Otto 板显示
+    路径共用，所有经 self.screen.preview_image 上屏的图片（单词卡/音符卡/绘图）
+    都走它。改这一个宏即可"全部图片"生效。
+
+    幂等：已是 10000 则 SKIP；宏不存在则报错，绝不静默跳过。
+    """
+    target = os.path.join(xiaozhi_path, "main", "display", "lcd_display.h")
+    if not os.path.isfile(target):
+        raise RuntimeError(f"lcd_display.h 不存在: {target}，无法改图片显示时长")
+    src = open(target, encoding="utf-8").read()
+
+    if re.search(r"#define\s+PREVIEW_IMAGE_DURATION_MS\s+10000\b", src):
+        print(f"SKIP: 图片显示时长已是 10000ms -> {target}")
+        return
+    if re.search(r"#define\s+PREVIEW_IMAGE_DURATION_MS\s+5000\b", src):
+        new_src = re.sub(
+            r"(#define\s+PREVIEW_IMAGE_DURATION_MS\s+)5000\b",
+            r"\g<1>10000",
+            src,
+            count=1,
+        )
+        open(target, "w", encoding="utf-8").write(new_src)
+        print(f"OK: 图片显示时长 5000ms -> 10000ms -> {target}")
+        return
+    raise RuntimeError(f"找不到 PREVIEW_IMAGE_DURATION_MS 5000 宏，拒绝静默跳过 -> {target}")
+
+
+def add_audio_play_url_tool(xiaozhi_path):
+    """新增 self.audio.play_url 工具：下载 URL 的 OGG/Opus 音频并播放。
+
+    背景：设备固件原本只有音量控制和打包音效（PlaySound 吃 OGG/Opus），没有
+    播放任意 URL 音频的工具。MCP audio content 直返 WAV 会触发云端 WebSocket
+    1009 (message too big) 断连，故改在固件侧提供 play_url 工具。
+
+    实现要点：
+    - 下载写法照抄 preview_image 的 CreateHttp/Open/Read/Close；
+    - 播放复用 Application::GetInstance().GetAudioService().PlaySound(ogg)，
+      该接口直接吃内存中的 OGG/Opus 数据（OggDemuxer.Process）；
+    - 注入到 AddCommonTools() 内、tools_ 合并之前，用 AddTool 注册（LLM 可见）。
+
+    幂等：已注册则 SKIP；找不到锚点则报错，绝不静默跳过。
+    """
+    target = os.path.join(xiaozhi_path, "main", "mcp_server.cc")
+    if not os.path.isfile(target):
+        raise RuntimeError(f"mcp_server.cc 不存在: {target}，无法加 play_url 工具")
+    src = open(target, encoding="utf-8").read()
+
+    if '"self.audio.play_url"' in src:
+        print(f"SKIP: self.audio.play_url 已注册 -> {target}")
+        return
+
+    # include 补充：heap_caps 分配下载缓冲（preview_image 也用同样的头文件，
+    # v2.5.2 通过 esp_heap_caps.h 间接引入，这里显式补 header 保险）
+    anchor = '#include "application.h"'
+    if "#include <esp_heap_caps.h>" not in src:
+        if anchor not in src:
+            raise RuntimeError(f"找不到 include 锚点 {anchor!r} -> {target}")
+        src = src.replace(anchor, "#include <esp_heap_caps.h>\n" + anchor, 1)
+
+    # 工具注册代码块：插在 AddCommonTools 的 "Restore the original tools list" 之前
+    inject_anchor = "    // Restore the original tools list to the end of the tools list"
+    if inject_anchor not in src:
+        raise RuntimeError(f"找不到 AddCommonTools 注入锚点 -> {target}")
+
+    tool_code = r'''    // [custom] Download and play an OGG/Opus audio file from a URL (e.g. piano notes).
+    // The URL must be a publicly reachable HTTP(S) endpoint serving OGG/Opus audio.
+    AddTool("self.audio.play_url",
+            "Download and play an audio file from a URL. The audio must be in OGG/Opus "
+            "format. Use this to play piano notes or other sounds. Parameter: url = a "
+            "publicly reachable HTTP URL ending in .ogg.",
+            PropertyList({Property("url", kPropertyTypeString)}),
+            [](const PropertyList& properties) -> ToolResult {
+                auto url = properties["url"].value<std::string>();
+                auto http = Board::GetInstance().GetNetwork()->CreateHttp(10);
+                if (auto opened = http->Open("GET", url); !opened) {
+                    return std::unexpected("Failed to open URL: " + url + " (" +
+                                           opened.error().ToString() + ")");
+                }
+                auto status_code = http->GetStatusCode();
+                if (!status_code || *status_code != 200) {
+                    http->Close();
+                    return std::unexpected("Unexpected status code for audio: " + url);
+                }
+                size_t content_length = http->GetBodyLength();
+                if (content_length == 0 || content_length > 2 * 1024 * 1024) {
+                    http->Close();
+                    return std::unexpected("Invalid audio size: " + std::to_string(content_length));
+                }
+                std::string ogg(content_length, '\0');
+                size_t total_read = 0;
+                while (total_read < content_length) {
+                    auto ret = http->Read(ogg.data() + total_read, content_length - total_read);
+                    if (!ret || *ret == 0) {
+                        break;
+                    }
+                    total_read += *ret;
+                }
+                http->Close();
+                ogg.resize(total_read);
+                if (total_read == 0) {
+                    return std::unexpected("Empty audio downloaded: " + url);
+                }
+                Application::GetInstance().GetAudioService().PlaySound(ogg);
+                return true;
+            });
+
+'''
+    src = src.replace(inject_anchor, tool_code + inject_anchor, 1)
+    open(target, "w", encoding="utf-8").write(src)
+    print(f"OK: 新增 self.audio.play_url 工具 -> {target}")
+
+
+def gate_head_turn_on_active_state(xiaozhi_path):
+    """禁止设备待机时转头：在统一工具调用入口拦截 set_head_angles。
+
+    背景：全固件只有 World App 的 self.robot.set_head_angles 工具会转头，没有
+    固件级自动转头循环。待机时"自己转头"是 LLM 在空闲上下文里自主调用了该
+    工具。原方案想在 hal_mcp.cpp 里加状态闸门，但 World App 与 xiaozhi 通过
+    McpServer 单例解耦，hal_mcp.cpp 不 include application.h，跨模块拿状态有
+    编译风险。
+
+    改在 xiaozhi 侧的统一调用入口 McpServer::DoToolCall 拦截：所有工具调用
+    都经过这里，且此处已有 Application::GetInstance() 可用。当工具名为
+    self.robot.set_head_angles 且设备处于非活跃态（idle/starting/wifi 配置等）
+    时，直接返回错误拒绝执行；listening/speaking/connecting 等活跃态放行。
+
+    幂等：已注入拦截则 SKIP；找不到锚点则报错，绝不静默跳过。
+    """
+    target = os.path.join(xiaozhi_path, "main", "mcp_server.cc")
+    if not os.path.isfile(target):
+        raise RuntimeError(f"mcp_server.cc 不存在: {target}，无法加转头闸门")
+    src = open(target, encoding="utf-8").read()
+
+    if "Gate head turn: device is idle" in src:
+        print(f"SKIP: 转头状态闸门已注入 -> {target}")
+        return
+
+    anchor = "void McpServer::DoToolCall(int id, const std::string& tool_name, const cJSON* tool_arguments,\n                           ResponseSender response_sender) {"
+    if anchor not in src:
+        raise RuntimeError(f"找不到 DoToolCall 锚点，拒绝静默跳过 -> {target}")
+
+    gate = r'''void McpServer::DoToolCall(int id, const std::string& tool_name, const cJSON* tool_arguments,
+                           ResponseSender response_sender) {
+    // [custom] Gate head turning: only allow self.robot.set_head_angles while the
+    // device is actively conversing (listening/speaking/connecting). When idle,
+    // the LLM sometimes calls this tool on its own and the head keeps turning
+    // noisily. Reject it at this central call entry (all tools pass through here).
+    if (tool_name == "self.robot.set_head_angles") {
+        auto state = Application::GetInstance().GetDeviceState();
+        if (state != kDeviceStateListening && state != kDeviceStateSpeaking &&
+            state != kDeviceStateConnecting) {
+            ESP_LOGI(TAG, "Gate head turn: device is idle (state=%d), reject set_head_angles",
+                     (int)state);
+            ReplyError(id, "Head turn is only allowed while the device is awake and listening",
+                       response_sender);
+            return;
+        }
+    }
+'''
+    src = src.replace(anchor, gate, 1)
+    open(target, "w", encoding="utf-8").write(src)
+    print(f"OK: 注入待机转头闸门 -> {target}")
+
+
 def apply_repo_patch(path, patch_path):
     # Normalize Windows patch checkouts in memory; Git still handles the
     # dependency's own checkout line-ending rules.
@@ -191,6 +358,9 @@ def clone_or_update_repo(
     if os.path.basename(path.rstrip(os.sep)) == "xiaozhi-esp32":
         expose_preview_image_to_llm(path)
         fix_preview_image_jpeg_decode(path)
+        set_preview_image_duration(path)
+        add_audio_play_url_tool(path)
+        gate_head_turn_on_active_state(path)
 
 
 def fetch_dependencies():
