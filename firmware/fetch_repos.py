@@ -399,6 +399,124 @@ def clone_or_update_repo(
         add_audio_play_url_tool(path)
 
 
+
+def diagnose_motion_ble(script_dir):
+    """诊断 motion 遥控偶发卡死 + 修复 BLE 分片重组首片丢失不 reset。
+
+    1) hal_ble.cpp::BleFragmentAssembler::consume():
+       在 !_assembling 且 packet_index != 0 时补 reset()，避免首片丢失后
+       重组器滞留在等待状态导致后续分片帧被持续丢弃。
+       并在 _handle_ble_motion_write 加 1Hz 低频计数日志，确认 BLE 数据是否到达。
+    2) hal_servo.cpp::ScsServo::set_angle_impl():
+       加 1Hz 诊断日志，打印目标角/映射位置/舵机实际位置/扭矩/运行时行程边界，
+       用于判断卡住时是否总停在同一角度或边界被收缩。
+
+    幂等：已注入则 SKIP；找不到锚点则报错，绝不静默跳过。
+    """
+    ble_target = os.path.join(script_dir, "main", "hal", "hal_ble.cpp")
+    servo_target = os.path.join(script_dir, "main", "hal", "hal_servo.cpp")
+    if not os.path.isfile(ble_target) or not os.path.isfile(servo_target):
+        raise RuntimeError(f"诊断目标文件不存在: {ble_target}, {servo_target}")
+
+    # ---- 1. hal_ble.cpp ----
+    ble = open(ble_target, encoding="utf-8").read()
+    if "[MOTION-DIAG]" in ble:
+        print(f"SKIP: motion BLE 诊断已注入 -> {ble_target}")
+    else:
+        old_reset = """        if (!_assembling) {
+            if (packet_index != 0) {
+                mclog::tagWarn(_tag, "unexpected fragment index {}", packet_index);
+                return false;
+            }
+            start(total_len, total_packets);"""
+        new_reset = """        if (!_assembling) {
+            if (packet_index != 0) {
+                mclog::tagWarn(_tag, "unexpected fragment index {}", packet_index);
+                reset();
+                return false;
+            }
+            start(total_len, total_packets);"""
+        if ble.count(old_reset) != 1:
+            raise RuntimeError("hal_ble.cpp 分片首片锚点不唯一或缺失")
+        ble = ble.replace(old_reset, new_reset, 1)
+
+        old_cb = """static int _handle_ble_motion_write(const char* json_data, uint16_t len, uint16_t conn_handle)
+{
+    std::string payload;
+    uint16_t payload_len = len;
+    (void)conn_handle;
+    _recordIncomingWritePayload(len);
+    if (!_motion_assembler.consume(json_data, len, payload, payload_len)) {
+        return 0;
+    }
+    if (payload_len == 0) {
+        return 0;
+    }
+    GetHAL().onBleMotionData.emit(_cachePayload(_motion_payload_cache, payload));
+    return 0;
+}"""
+        new_cb = """static int _handle_ble_motion_write(const char* json_data, uint16_t len, uint16_t conn_handle)
+{
+    static uint32_t _motion_write_count = 0;
+    static uint32_t _motion_emit_count = 0;
+    static uint32_t _motion_diag_tick = 0;
+    _motion_write_count++;
+    std::string payload;
+    uint16_t payload_len = len;
+    (void)conn_handle;
+    _recordIncomingWritePayload(len);
+    if (!_motion_assembler.consume(json_data, len, payload, payload_len)) {
+        return 0;
+    }
+    if (payload_len == 0) {
+        return 0;
+    }
+    _motion_emit_count++;
+    const uint32_t _diag_now = GetHAL().millis();
+    if (_diag_now - _motion_diag_tick >= 1000) {
+        _motion_diag_tick = _diag_now;
+        mclog::tagInfo(_tag, "[MOTION-DIAG] writes={} emits={} last_len={}", _motion_write_count,
+                       _motion_emit_count, payload_len);
+    }
+    GetHAL().onBleMotionData.emit(_cachePayload(_motion_payload_cache, payload));
+    return 0;
+}"""
+        if ble.count(old_cb) != 1:
+            raise RuntimeError("hal_ble.cpp motion 回调锚点不唯一或缺失")
+        ble = ble.replace(old_cb, new_cb, 1)
+        open(ble_target, "w", encoding="utf-8").write(ble)
+        print(f"OK: motion BLE 诊断+分片 reset -> {ble_target}")
+
+    # ---- 2. hal_servo.cpp ----
+    servo = open(servo_target, encoding="utf-8").read()
+    if "[SERVO-DIAG]" in servo:
+        print(f"SKIP: servo 诊断已注入 -> {servo_target}")
+    else:
+        old_servo = """        check_mode(Mode::Position);
+        _scs_bus.WritePos(_config.id, mapped_angle, 20, 0);
+    }"""
+        new_servo = """        check_mode(Mode::Position);
+        _scs_bus.WritePos(_config.id, mapped_angle, 20, 0);
+
+        static uint32_t _servo_diag_tick[2] = {0, 0};
+        const uint32_t _diag_now = GetHAL().millis();
+        const int _diag_idx = _config.id == 1 ? 0 : 1;
+        if (_diag_now - _servo_diag_tick[_diag_idx] >= 1000) {
+            _servo_diag_tick[_diag_idx] = _diag_now;
+            mclog::tagInfo(_tag,
+                           "[SERVO-DIAG] id={} target_deg={} mapped={} raw={} torque={} runtimeLimit=[{},{}] angleLimit=[{},{}]",
+                           _config.id, angle, mapped_angle, _scs_bus.ReadPos(_config.id),
+                           _scs_bus.ReadToqueEnable(_config.id), _runtime_raw_pos_limit.x,
+                           _runtime_raw_pos_limit.y, getAngleLimit().x, getAngleLimit().y);
+        }
+    }"""
+        if servo.count(old_servo) != 1:
+            raise RuntimeError("hal_servo.cpp set_angle_impl 锚点不唯一或缺失")
+        servo = servo.replace(old_servo, new_servo, 1)
+        open(servo_target, "w", encoding="utf-8").write(servo)
+        print(f"OK: servo 1Hz 诊断 -> {servo_target}")
+
+
 def fetch_dependencies():
     script_dir = os.path.dirname(os.path.abspath(__file__))
     config_path = os.path.join(script_dir, "repos.json")
@@ -417,6 +535,7 @@ def fetch_dependencies():
 
     # 待机转头闸门：改 fork 仓库自己的 stackchan_display.cc（不在子模块里）
     gate_idle_motion_on_awake_state(script_dir)
+    diagnose_motion_ble(script_dir)
 
 
 if __name__ == "__main__":
