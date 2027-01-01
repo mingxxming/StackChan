@@ -499,15 +499,34 @@ def diagnose_motion_ble(script_dir):
         _scs_bus.WritePos(_config.id, mapped_angle, 20, 0);
 
         static uint32_t _servo_diag_tick[2] = {0, 0};
+        static int _servo_fail_streak[2] = {0, 0};
         const uint32_t _diag_now = GetHAL().millis();
         const int _diag_idx = _config.id == 1 ? 0 : 1;
         if (_diag_now - _servo_diag_tick[_diag_idx] >= 1000) {
             _servo_diag_tick[_diag_idx] = _diag_now;
+            const int _diag_raw = _scs_bus.ReadPos(_config.id);
+            const int _diag_torque = _scs_bus.ReadToqueEnable(_config.id);
+            const int _diag_volt = _scs_bus.ReadVoltage(_config.id);
+            if (_diag_raw < 0 || _diag_torque < 0) {
+                if (++_servo_fail_streak[_diag_idx] >= 2) {
+                    mclog::tagWarn(_tag,
+                                   "[SERVO-RECOVER] id={} bus timeout x{}, reinit UART1 and re-enable torque",
+                                   _config.id, _servo_fail_streak[_diag_idx]);
+                    _scs_bus.end();
+                    _scs_bus.begin(UART_NUM_1, 1000000, 6, 7);
+                    _scs_bus.EnableTorque(_config.id, 1);
+                    _current_mode = Mode::Position;
+                    _scs_bus.WritePos(_config.id, mapped_angle, 20, 0);
+                    _servo_fail_streak[_diag_idx] = 0;
+                }
+            } else {
+                _servo_fail_streak[_diag_idx] = 0;
+            }
             mclog::tagInfo(_tag,
-                           "[SERVO-DIAG] id={} target_deg={} mapped={} raw={} torque={} runtimeLimit=[{},{}] angleLimit=[{},{}]",
-                           _config.id, angle, mapped_angle, _scs_bus.ReadPos(_config.id),
-                           _scs_bus.ReadToqueEnable(_config.id), _runtime_raw_pos_limit.x,
-                           _runtime_raw_pos_limit.y, getAngleLimit().x, getAngleLimit().y);
+                           "[SERVO-DIAG] id={} target_deg={} mapped={} raw={} torque={} volt={} runtimeLimit=[{},{}] angleLimit=[{},{}]",
+                           _config.id, angle, mapped_angle, _diag_raw, _diag_torque, _diag_volt,
+                           _runtime_raw_pos_limit.x, _runtime_raw_pos_limit.y,
+                           getAngleLimit().x, getAngleLimit().y);
         }
     }"""
         if servo.count(old_servo) != 1:
