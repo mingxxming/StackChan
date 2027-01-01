@@ -536,6 +536,48 @@ def diagnose_motion_ble(script_dir):
         print(f"OK: servo 1Hz 诊断 -> {servo_target}")
 
 
+
+def remove_yaw_angle_limit(script_dir):
+    """yaw (id=1) 用于驱动脚传动，取消软件角度/位置限位。
+
+    1) hal_servo.cpp::Hal::servo_init(): yaw angleLimit 从 [-1280,1280] 放到 [-100000,100000]，
+       使 Servo::update_angle_anim_target / getCurrentAngle 不再钳位 yaw 目标角。
+    2) hal_servo.cpp::ScsServo::set_angle_impl(): yaw 跳过 _runtime_raw_pos_limit 钳位。
+    保留 yaw rawPosLimit=[0,1000] 作为 is_raw_pos_valid 判据，以便继续识别 raw=-1 总线读失败；
+    pitch (id=2) 保持原有全部限位与堵转保护。
+
+    幂等：已注入则 SKIP；锚点不唯一则报错，绝不静默跳过。
+    """
+    servo_target = os.path.join(script_dir, "main", "hal", "hal_servo.cpp")
+    if not os.path.isfile(servo_target):
+        raise RuntimeError(f"目标文件不存在: {servo_target}")
+    servo = open(servo_target, encoding="utf-8").read()
+    if "yaw 驱动脚传动: 取消软件限位" in servo:
+        print(f"SKIP: yaw 无限位已注入 -> {servo_target}")
+        return
+
+    old_cfg = """    yaw_servo_config.angleLimit             = Vector2i(-1280, 1280);
+    yaw_servo_config.rawPosLimit            = Vector2i(0, 1000);"""
+    new_cfg = """    yaw_servo_config.angleLimit             = Vector2i(-100000, 100000);  // yaw 驱动脚传动: 取消软件限位
+    yaw_servo_config.rawPosLimit            = Vector2i(0, 1000);"""
+    if servo.count(old_cfg) != 1:
+        raise RuntimeError("hal_servo.cpp yaw 配置锚点不唯一或缺失")
+    servo = servo.replace(old_cfg, new_cfg, 1)
+
+    old_clamp = """        int mapped_angle = _zero_pos + angle * 16 / 5 / 10;  // 一步对应 0.3125度, 0.3125 = 5/16
+        mapped_angle     = uitk::clamp(mapped_angle, _runtime_raw_pos_limit.x, _runtime_raw_pos_limit.y);"""
+    new_clamp = """        int mapped_angle = _zero_pos + angle * 16 / 5 / 10;  // 一步对应 0.3125度, 0.3125 = 5/16
+        if (_config.id != 1) {
+            mapped_angle = uitk::clamp(mapped_angle, _runtime_raw_pos_limit.x, _runtime_raw_pos_limit.y);
+        }"""
+    if servo.count(old_clamp) != 1:
+        raise RuntimeError("hal_servo.cpp set_angle_impl 钳位锚点不唯一或缺失")
+    servo = servo.replace(old_clamp, new_clamp, 1)
+
+    open(servo_target, "w", encoding="utf-8").write(servo)
+    print(f"OK: yaw 无限位 -> {servo_target}")
+
+
 def fetch_dependencies():
     script_dir = os.path.dirname(os.path.abspath(__file__))
     config_path = os.path.join(script_dir, "repos.json")
@@ -555,6 +597,7 @@ def fetch_dependencies():
     # 待机转头闸门：改 fork 仓库自己的 stackchan_display.cc（不在子模块里）
     gate_idle_motion_on_awake_state(script_dir)
     diagnose_motion_ble(script_dir)
+    remove_yaw_angle_limit(script_dir)
 
 
 if __name__ == "__main__":
