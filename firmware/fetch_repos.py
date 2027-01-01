@@ -558,7 +558,7 @@ def remove_yaw_angle_limit(script_dir):
 
     old_cfg = """    yaw_servo_config.angleLimit             = Vector2i(-1280, 1280);
     yaw_servo_config.rawPosLimit            = Vector2i(0, 1000);"""
-    new_cfg = """    yaw_servo_config.angleLimit             = Vector2i(-100000, 100000);  // yaw 驱动脚传动: 取消软件限位
+    new_cfg = """    yaw_servo_config.angleLimit             = Vector2i(-1437, 1687);  // yaw 驱动脚传动: 取消软件限位(对应 raw 0~1000 全行程)
     yaw_servo_config.rawPosLimit            = Vector2i(0, 1000);"""
     if servo.count(old_cfg) != 1:
         raise RuntimeError("hal_servo.cpp yaw 配置锚点不唯一或缺失")
