@@ -245,95 +245,6 @@ def add_audio_play_url_tool(xiaozhi_path):
     print(f"OK: 新增 self.audio.play_url 工具 -> {target}")
 
 
-def gate_idle_motion_on_awake_state(script_dir):
-    """待机时不转头，唤醒后才转头（反转 IdleMotionModifier 的启用时机）。
-
-    根因：World App 的 stackchan_display.cc::SetStatus() 原本在 STANDBY(待机)
-    时创建 IdleMotionModifier（每 4~12 秒随机环视转头），在 LISTENING/SPEAKING
-    (唤醒) 时移除。所以表现是"待机一直转、唤醒后反而不转"，与期望相反。
-
-    这个待机动画走 motion.lookAtNormalized/moveWithSpeed 直接驱动舵机，完全
-    不经过 MCP，故之前在 McpServer::DoToolCall 拦 set_head_angles 无效（已撤销）。
-
-    改法：对调 SetStatus 里 is_idle 分支的"创建/移除 idle modifier"逻辑——
-    待机时移除（pause），唤醒后创建（resume）。_is_xiaozhi_idle 的赋值保持
-    不变（hal.cpp 用它控制 update 循环降频，语义不能动）。
-
-    目标文件是 fork 仓库自己的 firmware/main/hal/board/stackchan_display.cc，
-    不在 xiaozhi-esp32 子模块里，故在 fetch_dependencies() 里单独调用。
-    幂等：已注入则 SKIP；找不到锚点则报错，绝不静默跳过。
-    """
-    target = os.path.join(script_dir, "main", "hal", "board", "stackchan_display.cc")
-    if not os.path.isfile(target):
-        raise RuntimeError(f"stackchan_display.cc 不存在: {target}，无法改待机转头")
-    src = open(target, encoding="utf-8").read()
-
-    if "Standby: pause idle motion" in src:
-        print(f"SKIP: 待机转头闸门已注入 -> {target}")
-        return
-
-    old = '''    if (is_idle) {
-        // Start idle motion
-        ESP_LOGW(TAG, "Start idle motion");
-        if (idle_motion_modifier_id_ < 0) {
-            if (idle_motion_level_ > 0) {
-                CreateIdleMotionModifier();
-            }
-            idle_expression_modifier_id_ = stackchan.addModifier(std::make_unique<IdleExpressionModifier>());
-        }
-
-        _is_xiaozhi_idle = true;
-    } else {
-        // Stop idle motion
-        ESP_LOGW(TAG, "Stop idle motion");
-        if (idle_motion_modifier_id_ >= 0) {
-            stackchan.removeModifier(idle_motion_modifier_id_);
-            idle_motion_modifier_id_ = -1;
-            stackchan.removeModifier(idle_expression_modifier_id_);
-            idle_expression_modifier_id_ = -1;
-        }
-
-        // if (!is_listening) {
-        //     // Return to default pose
-        //     motion.pitchServo().moveWithSpeed(200, 350);
-        //     motion.yawServo().moveWithSpeed(0, 350);
-        // }
-
-        _is_xiaozhi_idle = false;
-    }'''
-    new = '''    if (is_idle) {
-        // [custom] Standby: pause idle motion -> no random head turning while asleep.
-        ESP_LOGW(TAG, "Standby: pause idle motion");
-        if (idle_motion_modifier_id_ >= 0) {
-            stackchan.removeModifier(idle_motion_modifier_id_);
-            idle_motion_modifier_id_ = -1;
-            stackchan.removeModifier(idle_expression_modifier_id_);
-            idle_expression_modifier_id_ = -1;
-        }
-
-        _is_xiaozhi_idle = true;
-    } else {
-        // [custom] Awake (listening/speaking): resume idle motion so the head
-        // turns to look around only after the device has been woken up.
-        ESP_LOGW(TAG, "Awake: resume idle motion");
-        if (idle_motion_modifier_id_ < 0) {
-            if (idle_motion_level_ > 0) {
-                CreateIdleMotionModifier();
-            }
-            idle_expression_modifier_id_ = stackchan.addModifier(std::make_unique<IdleExpressionModifier>());
-        }
-
-        _is_xiaozhi_idle = false;
-    }'''
-    if old not in src:
-        raise RuntimeError(
-            f"找不到 SetStatus 里 idle motion 创建/移除代码，拒绝静默跳过 -> {target}"
-        )
-    src = src.replace(old, new, 1)
-    open(target, "w", encoding="utf-8").write(src)
-    print(f"OK: 待机转头闸门(待机pause/唤醒resume) -> {target}")
-
-
 def apply_repo_patch(path, patch_path):
     # Normalize Windows patch checkouts in memory; Git still handles the
     # dependency's own checkout line-ending rules.
@@ -416,8 +327,6 @@ def fetch_dependencies():
             patch = os.path.join(script_dir, patch)
         clone_or_update_repo(repo["url"], repo_path, branch, with_submodules, patch)
 
-    # 待机转头闸门：改 fork 仓库自己的 stackchan_display.cc（不在子模块里）
-    gate_idle_motion_on_awake_state(script_dir)
 
 
 if __name__ == "__main__":
