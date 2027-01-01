@@ -578,6 +578,40 @@ def remove_yaw_angle_limit(script_dir):
     print(f"OK: yaw 无限位 -> {servo_target}")
 
 
+
+def soften_servo_write_pos(script_dir):
+    """抑制舵机峰值电流：set_angle_impl 的 WritePos 从 (20ms, 不限速) 改为 (100ms, 限速300)。
+
+    现场证据：动作高位大电流瞬间两只舵机同时 raw/torque/volt=-1（静态 volt=51 偏低），
+    既非 BLE 也非固件逻辑。每 20ms 下发一次目标且要求 20ms 到位会持续拉出峰值电流，
+    放宽到位时间并限速可削平电流尖峰，降低供电瞬跌导致的舵机总线失联概率。
+
+    幂等：已注入则 SKIP；锚点不唯一则报错，绝不静默跳过。
+    """
+    servo_target = os.path.join(script_dir, "main", "hal", "hal_servo.cpp")
+    if not os.path.isfile(servo_target):
+        raise RuntimeError(f"目标文件不存在: {servo_target}")
+    servo = open(servo_target, encoding="utf-8").read()
+    if "yaw 驱动脚传动: 抑制峰值电流" in servo:
+        print(f"SKIP: 舵机限速已注入 -> {servo_target}")
+        return
+
+    old = """        check_mode(Mode::Position);
+        _scs_bus.WritePos(_config.id, mapped_angle, 20, 0);
+
+        static uint32_t _servo_diag_tick[2] = {0, 0};"""
+    new = """        check_mode(Mode::Position);
+        // yaw 驱动脚传动: 抑制峰值电流(100ms 到位 + 限速 300)
+        _scs_bus.WritePos(_config.id, mapped_angle, 100, 300);
+
+        static uint32_t _servo_diag_tick[2] = {0, 0};"""
+    if servo.count(old) != 1:
+        raise RuntimeError("hal_servo.cpp set_angle_impl WritePos 锚点不唯一或缺失")
+    servo = servo.replace(old, new, 1)
+    open(servo_target, "w", encoding="utf-8").write(servo)
+    print(f"OK: 舵机限速抑制峰值电流 -> {servo_target}")
+
+
 def fetch_dependencies():
     script_dir = os.path.dirname(os.path.abspath(__file__))
     config_path = os.path.join(script_dir, "repos.json")
@@ -598,6 +632,7 @@ def fetch_dependencies():
     gate_idle_motion_on_awake_state(script_dir)
     diagnose_motion_ble(script_dir)
     remove_yaw_angle_limit(script_dir)
+    soften_servo_write_pos(script_dir)
 
 
 if __name__ == "__main__":
